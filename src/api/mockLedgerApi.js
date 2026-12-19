@@ -1,73 +1,85 @@
-const completedRequests = new Map();
-
 export const INITIAL_MILESTONES = [
     {
-        id: 'MS-009',
-        title: 'Phase 3: Auth & Identity Service (RBAC & JWT)',
-        dueDate: '2026-12-18',
-        amountCents: 1850000,
-        clientPct: 60,
-        status: 'pending',
-        audit: ['Submitted for approval on Dec 15'],
-    },
-    {
-        id: 'MS-008',
-        title: 'Sprint 4 Frontend Foundation (Vite + JS + Tailwind)',
-        dueDate: '2026-12-12',
-        amountCents: 2400000,
+        id: 'MS-101',
+        title: 'Architecture & Integer-Cent Ledger Spec',
+        amountCents: 1200000,
+        dueDate: '2026-12-10',
         clientPct: 60,
         status: 'approved',
-        audit: ['Approved & released on Dec 12'],
+        audit: ['Approved on 2026-12-10'],
     },
     {
-        id: 'MS-007',
-        title: 'API Integration & Webhooks Gateway',
-        dueDate: '2026-12-10',
-        amountCents: 1200000,
+        id: 'MS-102',
+        title: 'Escrow Smart Contract & Webhook Guard',
+        amountCents: 1850000,
+        dueDate: '2026-12-22',
         clientPct: 60,
         status: 'pending',
-        audit: ['Submitted for approval on Dec 09'],
+        audit: ['Submitted for client approval'],
     },
     {
-        id: 'MS-010',
-        title: 'Post-launch Warranty Support Period',
-        dueDate: '2027-01-15',
-        amountCents: 800000,
+        id: 'MS-103',
+        title: 'Multi-Party Split Reconciliation UI',
+        amountCents: 950000,
+        dueDate: '2027-01-08',
         clientPct: 60,
         status: 'draft',
-        audit: ['Draft created on Dec 01'],
+        audit: ['Draft initialized'],
     },
     {
-        id: 'MS-005',
-        title: 'Legacy Migration Sub-Task',
+        id: 'MS-104',
+        title: 'Legacy CSV Importer (Superseded)',
+        amountCents: 420000,
         dueDate: '2026-11-28',
-        amountCents: 650000,
         clientPct: 60,
         status: 'voided',
-        audit: ['Voided by Client on Dec 01'],
+        audit: ['Voided prior to settlement'],
     },
 ];
 
-export async function mutateMilestone({
+export function mutateMilestone({
     id,
     patch,
     idempotencyKey,
     flakyMode = true,
-    latencyMs = 800,
+    signal,
 }) {
-    if (idempotencyKey && completedRequests.has(idempotencyKey)) {
-        return completedRequests.get(idempotencyKey);
-    }
+    return new Promise((resolve, reject) => {
+        const startedAt = performance.now();
+        const timer = setTimeout(() => {
+            if (signal?.aborted) {
+                reject(new DOMException('Mutation aborted', 'AbortError'));
+                return;
+            }
 
-    await new Promise((resolve) => setTimeout(resolve, latencyMs));
+            const latencyMs = Math.round(performance.now() - startedAt);
+            const shouldFail = flakyMode && Math.random() < 0.3;
 
-    if (flakyMode && Math.random() < 0.3) {
-        throw new Error(`Network timeout while updating #${id}. Rolled back.`);
-    }
+            if (shouldFail) {
+                const err = new Error('Simulated 503 network timeout (rolled back)');
+                err.code = 'MOCK_FLAKY_503';
+                err.latencyMs = latencyMs;
+                err.idempotencyKey = idempotencyKey;
+                reject(err);
+                return;
+            }
 
-    const result = { id, patch, timestamp: new Date().toLocaleTimeString() };
-    if (idempotencyKey) {
-        completedRequests.set(idempotencyKey, result);
-    }
-    return result;
+            resolve({
+                id,
+                patch,
+                idempotencyKey,
+                latencyMs,
+                timestamp: new Date().toLocaleTimeString(),
+            });
+        }, 800);
+
+        signal?.addEventListener(
+            'abort',
+            () => {
+                clearTimeout(timer);
+                reject(new DOMException('Mutation aborted', 'AbortError'));
+            },
+            { once: true }
+        );
+    });
 }

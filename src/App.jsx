@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useReducer, useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { INITIAL_MILESTONES, mutateMilestone } from './api/mockLedgerApi';
+import ActivityDrawer from './components/ActivityDrawer';
 import FilterBar from './components/FilterBar';
 import InspectorPanel from './components/InspectorPanel';
 import KpiStrip from './components/KpiStrip';
@@ -36,6 +37,14 @@ export default function App() {
   const [flakyMode, setFlakyMode] = useState(true);
   const [selectedId, setSelectedId] = useState(INITIAL_MILESTONES[0]?.id || null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [activityLog, setActivityLog] = useState([]);
+
+  // Per-row serialized queue & active AbortController map
+  const rowQueuesRef = useRef(new Map());
+  const rowControllersRef = useRef(new Map());
+  const latestItemsRef = useRef(state.items);
+  latestItemsRef.current = state.items;
 
   useEffect(() => {
     const handlePopState = () => setFilters(readUrlFilters());
@@ -65,55 +74,144 @@ export default function App() {
   const selectedItem =
     state.items.find((item) => item.id === selectedId) || visibleItems[0] || null;
 
+  const failedCount = useMemo(
+    () => activityLog.filter((ev) => ev.status === 'rolled_back').length,
+    [activityLog]
+  );
+
   function updateFilters(patch) {
     setFilters((prev) => ({ ...prev, ...patch }));
   }
 
-  async function handleMutate(item, patch, label) {
-    const reqId = `${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const idempotencyKey = `${item.id}-${JSON.stringify(patch)}-${Date.now()}`;
-    const previousSnapshot = {
-      ...item,
-      audit: [...(item.audit || [])],
-    };
+  function enqueueRowMutation(id, task) {
+    const prevQueue = rowQueuesRef.current.get(id) || Promise.resolve();
+    const nextQueue = prevQueue.catch(() => {}).then(task);
+    rowQueuesRef.current.set(id, nextQueue);
+    return nextQueue;
+  }
 
-    dispatch({
-      type: 'OPTIMISTIC_UPDATE',
-      payload: {
-        id: item.id,
-        patch,
-        reqId,
-        logEntry: `Optimistic: ${label} dispatched`,
-      },
-    });
+  function handleMutate(item, patch, label, options = {}) {
+    const { replacePending = false } = options;
 
-    try {
-      const result = await mutateMilestone({
-        id: item.id,
-        patch,
-        idempotencyKey,
-        flakyMode,
-      });
-
-      dispatch({
-        type: 'COMMIT_UPDATE',
-        payload: {
-          id: item.id,
-          reqId,
-          timestamp: result.timestamp,
-        },
-      });
-    } catch (err) {
-      dispatch({
-        type: 'ROLLBACK_UPDATE',
-        payload: {
-          id: item.id,
-          reqId,
-          previousSnapshot,
-          errorMsg: err.message,
-        },
-      });
+    if (replacePending) {
+      rowControllersRef.current.get(item.id)?.abort();
     }
+
+    return enqueueRowMutation(item.id, async () => {
+      const currentItem =
+        latestItemsRef.current.find((row) => row.id === item.id) || item;
+      const reqId = `${item.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const idempotencyKey = `${item.id}-${JSON.stringify(patch)}-${Date.now()}`;
+      const previousSnapshot = {
+        ...currentItem,
+        audit: [...(currentItem.audit || [])],
+      };
+
+      const controller = new AbortController();
+      rowControllersRef.current.set(item.id, controller);
+
+      const eventId = `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setActivityLog((prev) => [
+        {
+          id: eventId,
+          milestoneId: item.id,
+          label,
+          status: 'queued',
+          timestamp: new Date().toLocaleTimeString(),
+          retryPayload: { milestoneId: item.id, patch, label },
+        },
+        ...prev.slice(0, 49),
+      ]);
+
+      dispatch({
+        type: 'OPTIMISTIC_UPDATE',
+        payload: {
+          id: item.id,
+          patch,
+          reqId,
+          logEntry: `Optimistic: ${label} dispatched`,
+        },
+      });
+
+      try {
+        const result = await mutateMilestone({
+          id: item.id,
+          patch,
+          idempotencyKey,
+          flakyMode,
+          signal: controller.signal,
+        });
+
+        dispatch({
+          type: 'COMMIT_UPDATE',
+          payload: {
+            id: item.id,
+            reqId,
+            timestamp: result.timestamp,
+          },
+        });
+
+        setActivityLog((prev) =>
+          prev.map((ev) =>
+            ev.id === eventId
+              ? {
+                  ...ev,
+                  status: 'committed',
+                  latencyMs: result.latencyMs,
+                  timestamp: result.timestamp,
+                }
+              : ev
+          )
+        );
+      } catch (err) {
+        const isAborted = err?.name === 'AbortError';
+
+        dispatch({
+          type: 'ROLLBACK_UPDATE',
+          payload: {
+            id: item.id,
+            reqId,
+            previousSnapshot,
+            failedPatch: patch,
+            errorMsg: err.message,
+            aborted: isAborted,
+          },
+        });
+
+        const diff = Object.keys(patch)
+          .filter((k) => previousSnapshot[k] !== patch[k])
+          .map((k) => `${k}: ${patch[k]} ← ${previousSnapshot[k]}`);
+
+        setActivityLog((prev) =>
+          prev.map((ev) =>
+            ev.id === eventId
+              ? {
+                  ...ev,
+                  status: isAborted ? 'aborted' : 'rolled_back',
+                  latencyMs: err.latencyMs,
+                  error: isAborted ? 'Aborted by newer slider edit' : err.message,
+                  diff,
+                }
+              : ev
+          )
+        );
+      } finally {
+        if (rowControllersRef.current.get(item.id) === controller) {
+          rowControllersRef.current.delete(item.id);
+        }
+      }
+    });
+  }
+
+  function handleRetryEvent(event) {
+    const target = state.items.find((row) => row.id === event.milestoneId);
+    if (!target || !event.retryPayload) return;
+    setSelectedId(target.id);
+    handleMutate(
+      target,
+      event.retryPayload.patch,
+      `Retry: ${event.retryPayload.label}`
+    );
   }
 
   function handleExportCsv() {
@@ -169,6 +267,14 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setDrawerOpen(true)}
+              className="rounded-lg border border-[#233C50] bg-[#0E1E2B] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-400/50 sm:text-sm"
+            >
+              Activity{failedCount > 0 ? ` (${failedCount} err)` : ''}
+            </button>
+
+            <button
+              type="button"
               onClick={handleExportCsv}
               className="rounded-lg border border-[#233C50] bg-[#0E1E2B] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-cyan-400/50 sm:text-sm"
             >
@@ -204,6 +310,14 @@ export default function App() {
           <InspectorPanel item={selectedItem} onMutate={handleMutate} />
         </main>
       </div>
+
+      <ActivityDrawer
+        open={drawerOpen}
+        events={activityLog}
+        onClose={() => setDrawerOpen(false)}
+        onClear={() => setActivityLog([])}
+        onRetryEvent={handleRetryEvent}
+      />
 
       {modalOpen && (
         <MilestoneModal
