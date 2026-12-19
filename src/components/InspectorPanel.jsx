@@ -1,6 +1,26 @@
+import { useEffect, useRef, useState } from 'react';
 import { calculateSplit, formatUSD } from '../domain/money';
 
 export default function InspectorPanel({ item, onMutate }) {
+  const [draftPct, setDraftPct] = useState(item?.clientPct ?? 60);
+  const debounceTimerRef = useRef(null);
+  const latestItemRef = useRef(item);
+
+  useEffect(() => {
+    latestItemRef.current = item;
+    if (item && !item._syncing) {
+      setDraftPct(item.clientPct);
+    }
+  }, [item?.id, item?.clientPct, item?._syncing]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+    };
+  }, []);
+
   if (!item) {
     return (
       <aside className="rounded-xl border border-[#233C50] bg-[#142838] p-5 text-sm text-slate-400 shadow-sm">
@@ -9,12 +29,43 @@ export default function InspectorPanel({ item, onMutate }) {
     );
   }
 
-  const split = calculateSplit(item.amountCents, item.clientPct);
+  const effectivePct = item._syncing ? item.clientPct : draftPct;
+  const split = calculateSplit(item.amountCents, effectivePct);
+  const isLocked = item.status === 'voided';
+
+  function handleSliderChange(e) {
+    const nextPct = Number(e.target.value);
+    setDraftPct(nextPct);
+
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
+
+    debounceTimerRef.current = setTimeout(() => {
+      const current = latestItemRef.current;
+      if (!current || current.status === 'voided') return;
+      if (current.clientPct === nextPct) return;
+
+      onMutate(
+        current,
+        { clientPct: nextPct },
+        `Split coalesced to ${nextPct}%`,
+        { replacePending: true }
+      );
+    }, 400);
+  }
 
   return (
     <aside className="space-y-4 rounded-xl border border-[#233C50] bg-[#142838] p-5 shadow-sm">
       <div className="border-b border-[#233C50] pb-3">
-        <div className="font-mono text-xs text-cyan-400">#{item.id}</div>
+        <div className="flex items-center justify-between">
+          <span className="font-mono text-xs text-cyan-400">#{item.id}</span>
+          {item._syncing && (
+            <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-300">
+              QUEUE SYNC
+            </span>
+          )}
+        </div>
         <h2 className="mt-0.5 text-base font-semibold text-slate-100">
           Milestone Inspector
         </h2>
@@ -28,6 +79,15 @@ export default function InspectorPanel({ item, onMutate }) {
         </div>
       </div>
 
+      {item._lastRollbackDiff?.length > 0 && (
+        <div className="rounded-lg border border-rose-400/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          <div className="font-semibold text-rose-300">Last Reverted Diff</div>
+          <div className="mt-0.5 font-mono text-[11px]">
+            {item._lastRollbackDiff.join(' • ')}
+          </div>
+        </div>
+      )}
+
       <div className="space-y-2">
         <div className="flex items-center justify-between text-xs font-medium text-slate-300">
           <span>Client Split: {split.clientPct}%</span>
@@ -38,15 +98,9 @@ export default function InspectorPanel({ item, onMutate }) {
           type="range"
           min="0"
           max="100"
-          value={item.clientPct}
-          disabled={item._syncing || item.status === 'voided'}
-          onChange={(e) =>
-            onMutate(
-              item,
-              { clientPct: Number(e.target.value) },
-              `Split changed to ${e.target.value}%`
-            )
-          }
+          value={draftPct}
+          disabled={isLocked}
+          onChange={handleSliderChange}
           aria-label="Client split percentage"
           className="w-full accent-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
         />
